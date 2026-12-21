@@ -6,13 +6,12 @@ github_api() (
 ) <<EOF
 ${GITHUB_API_TOKEN:+Authorization: Bearer $GITHUB_API_TOKEN}
 EOF
-
 github_releases() {
   local page=1 response count
   while :; do
-    response=$(github_api "https://api.github.com/repos/$1/releases?per_page=100&page=$page")
-    jq -c '.[]' <<<"$response"
-    count=$(jq 'length' <<<"$response")
+    response=$(github_api "https://api.github.com/repos/$1/releases?per_page=100&page=$page") || return
+    count=$(jq -ers 'if length == 1 and (.[0] | type == "array") then .[0] | length else error("Expected a release array") end' <<<"$response") || return
+    jq -c '.[]' <<<"$response" || return
     if [ "$count" -lt 100 ]; then
       break
     fi
@@ -34,8 +33,7 @@ graalvm_releases() {
     return 0
   fi
   (
-    github_releases graalvm/graalvm-ce-builds
-    github_releases oracle/graal
+    github_releases graalvm/graalvm-ce-builds && github_releases oracle/graal
   ) | jq -rs --arg requested "${1:-}" --arg platform "$platform" --arg legacy "$legacy" '
     def version_for($tag):
       if $tag | startswith("vm-") then
@@ -95,8 +93,9 @@ liberica_releases() {
     --data-urlencode 'bundle-type=standard' --data-urlencode 'package-type=tar.gz' \
     --data-urlencode 'build-type=all' --data-urlencode 'installation-type=archive' \
     --data-urlencode 'fields=version,filename,components,component,embedded' |
-    jq -c '
-      [.[] | . as $release
+    jq -ces '
+      if length == 1 and (.[0] | type == "array") then .[0] else error("Expected a release array") end
+      | [.[] | . as $release
         | select(.version | test("^[0-9]+(\\.[0-9]+)*\\+[0-9]+$"))
         | .components[]
         | select(.component == "liberica" and .embedded)
@@ -108,12 +107,12 @@ liberica_releases() {
 if [ "${BASH_SOURCE[0]}" = "$0" ]; then
   set -eo pipefail
 
-  (
+  versions=$(
     liberica_releases | jq -r '
       map(.version) | unique
       | sort_by(split("+") | [(.[0] | split(".") | map(tonumber)), (.[1] | tonumber)])
       | .[] | "liberica-nik-\(.)"
-    '
-    graalvm_releases
-  ) | xargs echo
+    ' && graalvm_releases
+  )
+  xargs echo <<<"$versions"
 fi

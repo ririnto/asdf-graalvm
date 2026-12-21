@@ -12,3 +12,7 @@ format-check:
 lint:
 	shellcheck -x -P SCRIPTDIR $(SRCFILES)
 .PHONY: lint
+
+test:
+	bash tests/version-discovery.sh
+.PHONY: test
