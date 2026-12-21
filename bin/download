@@ -1,34 +1,159 @@
-#!/usr/bin/env bash
-set -eo pipefail
+#!/usr/bin/env sh
+set -e
 
-. "$(dirname "$0")/list-all"
+if [ "$ASDF_INSTALL_TYPE" != version ]; then
+  echo "The asdf-graalvm plugin only supports official binary releases." >&2
+  exit 1
+fi
 
-download_liberica() {
-  local version=$1
-  local archive=$2
-  local release filename jdk_version tag asset download_url digest
-  if ! release=$(liberica_releases | jq -er --arg version "$version" '.[] | select(.version == $version) | [.filename, .jdk] | @tsv'); then
-    echo "Liberica NIK version $version is unavailable for this platform." >&2
-    return 1
-  fi
-  read -r filename jdk_version <<<"$release"
-  tag=$(jq -nr --arg tag "$version-$jdk_version" '$tag | @uri')
-  if ! asset=$(
-    github_api "https://api.github.com/repos/bell-sw/LibericaNIK/releases/tags/$tag" |
-      jq -er --arg filename "$filename" '
-        select(.draft == false and .prerelease == false)
-        | .assets[]
-        | select(.name == $filename)
-        | select(.browser_download_url | startswith("https://github.com/bell-sw/LibericaNIK/releases/download/"))
-        | select(.digest | type == "string" and test("^sha256:[0-9a-f]{64}$"))
-        | [.browser_download_url, (.digest | ltrimstr("sha256:"))] | @tsv
-      '
-  ); then
-    echo "Could not find a SHA-256 digest for $filename in BellSoft's release." >&2
-    return 1
-  fi
-  read -r download_url digest <<<"$asset"
-  curl -fLsS --retry 2 --max-time 300 --proto '=https' --proto-redir '=https' -o "$archive" "$download_url"
+system=$(uname -s)
+case "$system" in
+  Linux) strip_level=1 ;;
+  Darwin) strip_level=3 ;;
+  *)
+    echo "$system is not supported." >&2
+    exit 1
+    ;;
+esac
+
+set -- "${GITHUB_API_TOKEN:+Authorization: Bearer $GITHUB_API_TOKEN}"
+unset GITHUB_API_TOKEN
+
+cpu=$(uname -m)
+case "$system:$cpu" in
+  Linux:x86_64) os=linux arch=x86 platform=linux-x64 legacy=linux-amd64 ;;
+  Linux:arm64 | Linux:aarch64) os=linux arch=arm platform=linux-aarch64 legacy=linux-aarch64 ;;
+  Darwin:x86_64) os=macos arch=x86 platform=macos-x64 legacy=darwin-amd64 ;;
+  Darwin:arm64 | Darwin:aarch64) os=macos arch=arm platform=macos-aarch64 legacy=darwin-aarch64 ;;
+  *) platform= ;;
+esac
+if [ "$system" = Linux ] && [ -e "/lib/ld-musl-$cpu.so.1" ]; then
+  os=linux-musl
+fi
+
+stage=$(mktemp -d "${ASDF_DOWNLOAD_PATH%/*}/.graalvm.XXXXXX")
+trap 'rm -rf -- "$stage"' 0
+archive="$stage/graalvm.tar.gz"
+
+case "$ASDF_INSTALL_VERSION" in
+  liberica-nik-*)
+    version=${ASDF_INSTALL_VERSION#liberica-nik-}
+    if [ -z "$platform" ]; then
+      echo "Liberica NIK version $version is unavailable for this platform." >&2
+      exit 1
+    fi
+
+    curl -fsS --max-time 30 --get 'https://api.bell-sw.com/v1/nik/releases' \
+      --data-urlencode "os=$os" --data-urlencode "arch=$arch" --data-urlencode 'bitness=64' \
+      --data-urlencode 'bundle-type=standard' --data-urlencode 'package-type=tar.gz' \
+      --data-urlencode 'build-type=all' --data-urlencode 'installation-type=archive' \
+      --data-urlencode 'fields=version,filename,components,component,embedded' \
+      -o "$stage/liberica"
+    if ! release=$(jq -ers --arg version "$version" '
+      if length == 1 and (.[0] | type == "array") then .[0]
+      else error("Expected a BellSoft releases array")
+      end
+      | [.[] | select(.version == $version and (.version | test("^[0-9]+(\\.[0-9]+)*\\+[0-9]+$")))
+         | .filename as $filename
+         | .components[]
+         | select(.component == "liberica" and .embedded)
+         | select(.version | test("^25([.+])"))
+         | [$filename, .version]]
+      | first | select(. != null) | @tsv
+    ' "$stage/liberica"); then
+      echo "Liberica NIK version $version is unavailable for this platform." >&2
+      exit 1
+    fi
+    IFS="$(printf '\t')" read -r filename jdk_version <<EOF
+$release
+EOF
+
+    tag=$(jq -nr --arg tag "$version-$jdk_version" '$tag | @uri')
+    curl --disable -fsS --max-time 30 --header @- -o "$stage/bellsoft-release" \
+      "https://api.github.com/repos/bell-sw/LibericaNIK/releases/tags/$tag" <<EOF
+$1
+EOF
+    if ! asset=$(jq -ers --arg filename "$filename" '
+      if length == 1 and (.[0] | type == "object") then .[0]
+      else error("Expected a BellSoft GitHub release object")
+      end
+      | select(.draft == false and .prerelease == false)
+      | [.assets[]
+         | select(.name == $filename)
+         | select(.browser_download_url | startswith("https://github.com/bell-sw/LibericaNIK/releases/download/"))
+         | select(.digest | type == "string" and test("^sha256:[0-9a-f]{64}$"))
+         | [.browser_download_url, (.digest | ltrimstr("sha256:"))]]
+      | first | select(. != null) | @tsv
+    ' "$stage/bellsoft-release"); then
+      echo "Could not find a SHA-256 digest for $filename in BellSoft's release." >&2
+      exit 1
+    fi
+    IFS="$(printf '\t')" read -r download_url digest <<EOF
+$asset
+EOF
+    ;;
+  *)
+    if [ -z "$platform" ] || [ "$os" = linux-musl ]; then
+      echo "GraalVM version $ASDF_INSTALL_VERSION is unavailable for this platform." >&2
+      exit 1
+    fi
+
+    : >"$stage/graalvm"
+    for repo in graalvm/graalvm-ce-builds oracle/graal; do
+      page=1
+      while :; do
+        curl --disable -fsS --max-time 30 --header @- -o "$stage/page" \
+          "https://api.github.com/repos/$repo/releases?per_page=100&page=$page" <<EOF
+$1
+EOF
+        count=$(jq -ers '
+          if length == 1 and (.[0] | type == "array") then .[0] | length
+          else error("Expected a GitHub releases array")
+          end
+        ' "$stage/page")
+        cat "$stage/page" >>"$stage/graalvm"
+        printf '\n' >>"$stage/graalvm"
+        if [ "$count" -lt 100 ]; then
+          break
+        fi
+        page=$((page + 1))
+      done
+    done
+
+    download_url=$(jq -rs --arg requested "$ASDF_INSTALL_VERSION" --arg platform "$platform" --arg legacy "$legacy" '
+      [.[][] | select(.draft | not)
+       | .tag_name as $tag
+       | .assets[]
+       | select(.browser_download_url | test("^https://github\\.com/(graalvm/graalvm-ce-builds|oracle/graal)/releases/download/"))
+       | select((.name
+                 | if $tag | startswith("vm-") then
+                     ($tag | ltrimstr("vm-")) as $version
+                     | if . == "graalvm-ce-\($legacy)-\($version).tar.gz"
+                         or . == "graalvm-ce-\($version)-\($legacy | sub("^darwin-"; "macos-")).tar.gz" then $version
+                       else capture("^graalvm-ce-(?<java>java[0-9]+)-\($legacy)-(?<version>[0-9.]+)\\.tar\\.gz$")
+                         | select(.version == $version)
+                         | "\(.version)-\(.java)"
+                       end
+                   elif $tag | startswith("jdk-") then
+                     select(endswith("_\($platform)_bin.tar.gz") and startswith("graalvm-community-jdk-"))
+                     | $tag | ltrimstr("jdk-")
+                   elif $tag | startswith("graal-") then
+                     capture("^graalvm-community-jdk-(?<version>[0-9]+i[0-9]+-[0-9.]+)_\($platform)_bin\\.tar\\.gz$")
+                     | .version
+                   else empty
+                   end) == $requested)
+       | .browser_download_url]
+      | first // empty
+    ' "$stage/graalvm")
+    if [ -z "$download_url" ]; then
+      echo "GraalVM version $ASDF_INSTALL_VERSION is unavailable for this platform." >&2
+      exit 1
+    fi
+    ;;
+esac
+
+curl -fLsS --retry 2 --max-time 300 --proto '=https' --proto-redir '=https' -o "$archive" "$download_url"
+if [ "${ASDF_INSTALL_VERSION#liberica-nik-}" != "$ASDF_INSTALL_VERSION" ]; then
   if [ -n "$(command -v sha256sum)" ]; then
     set -- sha256sum
   else
@@ -37,39 +162,7 @@ download_liberica() {
   "$@" -c - <<EOF
 $digest  $archive
 EOF
-}
-
-if [ "$ASDF_INSTALL_TYPE" != version ]; then
-  echo "The asdf-graalvm plugin only supports official binary releases." >&2
-  exit 1
 fi
-
-case "$(uname -s)" in
-  Linux) strip_level=1 ;;
-  Darwin) strip_level=3 ;;
-  *)
-    echo "$(uname -s) is not supported." >&2
-    exit 1
-    ;;
-esac
-
-stage=$(mktemp -d "${ASDF_DOWNLOAD_PATH%/*}/.graalvm.XXXXXX")
-trap 'rm -rf "$stage"' EXIT
-archive="$stage/graalvm.tar.gz"
-
-case "$ASDF_INSTALL_VERSION" in
-  liberica-nik-*)
-    download_liberica "${ASDF_INSTALL_VERSION#liberica-nik-}" "$archive"
-    ;;
-  *)
-    url=$(graalvm_releases "$ASDF_INSTALL_VERSION")
-    if [ -z "$url" ]; then
-      echo "GraalVM version $ASDF_INSTALL_VERSION is unavailable for this platform." >&2
-      exit 1
-    fi
-    curl -fLsS --retry 2 --max-time 300 --proto '=https' --proto-redir '=https' -o "$archive" "$url"
-    ;;
-esac
 
 mkdir "$stage/jdk"
 tar -xzf "$archive" --strip-components "$strip_level" -C "$stage/jdk"

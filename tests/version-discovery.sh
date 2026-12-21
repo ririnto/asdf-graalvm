@@ -15,6 +15,17 @@ esac
 MOCK
 cat >"$probe/curl" <<'MOCK'
 #!/usr/bin/env sh
+output=
+previous=
+for argument do
+  if [ "$previous" = -o ]; then
+    output=$argument
+  fi
+  previous=$argument
+done
+if [ -n "$output" ]; then
+  exec >"$output"
+fi
 case "$*" in
   *bell-sw.com*) provider=liberica ;;
   *graalvm-ce-builds*) provider=community ;;
@@ -45,6 +56,11 @@ unset GITHUB_API_TOKEN
 
 result=$(FAIL_PROVIDER='' "$root/bin/list-all")
 [ "$result" = '25.0.2' ]
+[ "$(FAIL_PROVIDER='' "$root/bin/latest-stable")" = '25.0.2' ]
+[ "$(FAIL_PROVIDER='' "$root/bin/latest-stable" 25)" = '25.0.2' ]
+[ "$(FAIL_PROVIDER='' "$root/bin/latest-stable" 99)" = '' ]
+[ "$("$root/bin/list-bin-paths")" = bin ]
+[ "$(ASDF_INSTALL_PATH='/tmp/example jdk' sh -c '. "$1"; echo "$JAVA_HOME"' sh "$root/bin/exec-env")" = '/tmp/example jdk' ]
 for provider in liberica community oracle; do
   if FAIL_PROVIDER=$provider "$root/bin/list-all" >"$probe/out" 2>"$probe/err"; then
     echo "A failed $provider lookup reported success." >&2
@@ -61,7 +77,7 @@ for payload in liberica-empty liberica-object oracle-multiple; do
     echo "The malformed $payload response reported success." >&2
     exit 1
   fi
-  if [ -s "$probe/out" ] || ! grep -q 'Expected a release array' "$probe/err"; then
+  if [ -s "$probe/out" ] || ! grep -Eq 'Expected a (BellSoft|GitHub) releases array' "$probe/err"; then
     echo "The malformed $payload response returned partial data or lost its diagnostic." >&2
     exit 1
   fi
