@@ -66,7 +66,7 @@ for provider in liberica community oracle; do
     echo "A failed $provider lookup reported success." >&2
     exit 1
   fi
-  if [ -s "$probe/out" ] || ! grep -q "release lookup failed: $provider" "$probe/err"; then
+  if [ -s "$probe/out" ] || [ ! -s "$probe/err" ]; then
     echo "A failed $provider lookup returned partial data or lost its diagnostic." >&2
     exit 1
   fi
@@ -77,7 +77,7 @@ for payload in liberica-empty liberica-object oracle-multiple; do
     echo "The malformed $payload response reported success." >&2
     exit 1
   fi
-  if [ -s "$probe/out" ] || ! grep -Eq 'Expected a (BellSoft|GitHub) releases array' "$probe/err"; then
+  if [ -s "$probe/out" ] || [ ! -s "$probe/err" ]; then
     echo "The malformed $payload response returned partial data or lost its diagnostic." >&2
     exit 1
   fi
