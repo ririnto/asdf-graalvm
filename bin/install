@@ -1,8 +1,8 @@
-#!/usr/bin/env bash
+#!/usr/bin/env sh
 set -e
 
 stage=$(mktemp -d "${ASDF_INSTALL_PATH%/*}/.graalvm.XXXXXX")
-trap 'rm -rf "$stage"' EXIT
+trap 'rm -rf -- "$stage"' 0
 if [ -n "${ASDF_DOWNLOAD_PATH:-}" ]; then
   mkdir "$stage/jdk"
   cp -Rp "$ASDF_DOWNLOAD_PATH/." "$stage/jdk"

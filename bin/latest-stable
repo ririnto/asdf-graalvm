@@ -1,0 +1,13 @@
+#!/usr/bin/env sh
+set -e
+
+versions=$("$(dirname "$0")/list-all")
+jq -Rrs --arg query "${1:-}" '
+  [splits("[[:space:]]+")
+   | if $query == "" then select(test("^[0-9]"))
+     else select(startswith($query))
+     end]
+  | last // empty
+' <<EOF
+$versions
+EOF
