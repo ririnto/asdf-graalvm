@@ -112,7 +112,7 @@ EOF
           end
         ' "$stage/page")
         cat "$stage/page" >>"$stage/graalvm"
-        printf '\n' >>"$stage/graalvm"
+        echo >>"$stage/graalvm"
         if [ "$count" -lt 100 ]; then
           break
         fi
